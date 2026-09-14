@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -37,6 +37,7 @@ export class SrEkf {
   private _debugGateThreshDeg = 0;
   private _debugMagAlpha = 0;
   private lastMovingPsi = NaN;
+  private lastMagRate = 0;
   private lastMovingTimeMs = 0;
 
   private readonly tmpF = matCreate(N, N);
@@ -213,6 +214,7 @@ private _zuptWeight = 0;
     this.bufTail = 0;
     this.bufLen = 0;
     this.lastMovingPsi = NaN;
+    this.lastMagRate = 0;
     this.lastMovingTimeMs = 0;
     this.imuTS.clear();
     this.stepTS.clear();
@@ -1856,6 +1858,7 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
         while (dBearing > Math.PI) dBearing -= 2 * Math.PI;
         while (dBearing < -Math.PI) dBearing += 2 * Math.PI;
         const magRate = Math.abs(dBearing / dtCall);
+        this.lastMagRate = magRate;
         const gyroRate = Math.abs(this.lastOmega);
         // Speed-dependent margin: at v≈0 the gyro yaw rate (rr.alpha) may be
         // unavailable on some Android devices, so phone rotation is only visible
@@ -2041,9 +2044,24 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
           const priorWeight = 1 - secSinceMoving / 30;
           // Direction from current ψ to the last known good heading
           const priorInnov = wrapAngle(this.lastMovingPsi - this.x[I.PSI]);
-          // Compass agrees (pulls toward prior) → let it through.
-          // Compass disagrees (pulls away from prior) → dampen.
-          if (innov * priorInnov < 0) {
+          // Positional heading hold. The old rate damp could not stop the
+          // creep — the innovation is recomputed every updateMag call and
+          // `psi += innov*alpha` still marched ψ toward the corrupted compass
+          // at ~8-30 s (log: mAlpha 0.08-0.2 while psi slid -112 → -125.6 at a
+          // red light), and on the very FIRST stopped update priorInnov ≈ 0
+          // made the damp evaluate to 1, letting a full ~18.7° jump through.
+          // Hard veto instead: when the compass target disagrees with the
+          // last known good heading by more than the hold band AND the compass
+          // is static (lastMagRate ≈ 0 — red-light interference is a fixed
+          // bias, not rotation), ψ is not allowed to move toward it. A genuine
+          // phone rotation at rest moves the bearing between calls (magRate >
+          // 0), so it passes through the veto and the blend tracks it; the
+          // compass then re-anchors from that new heading.
+          const priorDev = wrapAngle(psiMag - this.lastMovingPsi);
+          if (Math.abs(priorDev) > MAG_REST_HOLD_BAND &&
+              Math.abs(this.lastMagRate) < MAG_REST_STATIC_RATE) {
+            alpha = 0;
+          } else if (priorInnov !== 0 && innov * priorInnov < 0) {
             const damp = Math.max(0, 1 - priorWeight * Math.min(Math.abs(priorInnov) / 0.3, 1));
             alpha *= damp;
           }

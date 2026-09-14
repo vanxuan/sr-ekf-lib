@@ -189,6 +189,8 @@ export const MAG_REST_ALPHA_SCALE = 0.5;
 export const MAG_REST_ALPHA_CLAMP = 1.0;
 export const MAG_REST_PRIOR_DECAY_S = 30;
 export const MAG_REST_PRIOR_DELTA_SCALE = 0.3;
+export const MAG_REST_HOLD_BAND = 0.1; // rad (~5.7°) — ψ may not leave this band from lastMovingPsi while at rest
+export const MAG_REST_STATIC_RATE = 0.1; // rad/s — compass below this bearing-rate is "static" (interference), the rest-hold veto engages
 
 // ─── Pure functions (table-driven, unit-testable) ─────────────────
 

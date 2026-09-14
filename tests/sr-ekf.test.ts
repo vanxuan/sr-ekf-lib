@@ -1776,6 +1776,39 @@ describe('SrEkf', () => {
     expect(finalErr * 180 / Math.PI).toBeLessThan(2)
   })
 
+  it('should hold heading at the road direction when the compass creeps at a red light', () => {
+    // Regression: magnetic interference at a red light corrupts the compass
+    // (log: road ψ ≈ -93.5°, compass-sourced ψ ≈ -125.6°, an 18.7° one-step jump
+    // on the very first stopped update, then a slow slide over ~8-30s while
+    // magAlpha sat at 0.08-0.2). The at-rest heading hold must clamp ψ within
+    // MAG_REST_HOLD_BAND of the last known good heading instead of rate-damping —
+    // the damp only slowed the creep because innov is recomputed every updateMag.
+    const ekf = new SrEkf({ measurementNoise: { heading: 0.1 } })
+    ekf.reset(0, 0, 5, 0) // driving east at 5 m/s
+    const dt = 0.02
+    const CORRUPT_BEARING = 0.5 // rad ~28.6° off the road heading
+    let gpsT = 0
+    let worst = 0
+    // Phase 1: 2s driving east — captures lastMovingPsi ≈ 0.
+    for (let t = 0; t < 2; t += dt) {
+      ekf.predict(0, 0, 0, dt, Math.round(t * 1000))
+      ekf.updateGps(5 * t, 0, 5, 0, Math.round(t * 1000))
+    }
+    // Phase 2: 10s stopped at the red light with a corrupted compass. Brake
+    // 5 → 0 in one step (real-world: GPS reports v≈0 at a stop), then rest.
+    for (let i = 0; i < 50; i++) {
+      const t = 2 + i * 0.2
+      const ts = Math.round(t * 1000)
+      ekf.predict(i === 0 ? -25 : 0, 0, 0, 0.2, ts)
+      ekf.updateMag(CORRUPT_BEARING, ts)
+      if (ts - gpsT >= 1000) { gpsT = ts; ekf.updateGps(10, 0, 0, 0, ts) }
+      worst = Math.max(worst, Math.abs(ekf.getState().psi))
+    }
+    // ψ must stay near the road direction — the corrupted compass may not drag it.
+    expect(worst).toBeLessThan(0.15) // old code: an 18.7° jump + full convergence ~0.3-0.5 rad
+    expect(Math.abs(ekf.getState().psi)).toBeLessThan(0.12)
+  })
+
   it('should track a genuine table rotation via gyro and re-anchor to the compass after it stops', () => {
     // Guard for the gyro-confirmed rotation guard: while |ω| > 0.05 the mag
     // update is skipped, so a real rest rotation (mag bearing rotating in step
