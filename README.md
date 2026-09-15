@@ -184,7 +184,7 @@ new SrEkf({
 
 4. **ZUPT** (on IMU): when the vehicle is stopped (fused motionStillness, GPS-gated — raw IMU variance is not used), a zero-velocity pseudo-measurement corrects biases through cross-covariance.
 
-5. **GPS re-acquisition** (after loss): when coasting and a GPS fix's innovation is statistically implausible, the filter snaps directly to the fix (`resetFromGps`) — biases learned during coasting are preserved. The outlier guard no longer masks large position jumps: if it inflates measurement noise >3× and the jump is physically plausible, the fix is force-accepted (when moving >0.5 m/s or the jump exceeds 15m) so recovery is immediate instead of minute-long.
+5. **GPS re-acquisition** (after loss): when coasting and a GPS fix's innovation is statistically implausible, the filter snaps directly to the fix (`resetFromGps`) — biases learned during coasting are preserved, and heading is only re-derived from the GPS velocity direction when the measured speed exceeds 1 m/s (a stopped fix's `atan2(vx,vy)=0` must not snap the icon heading to the nose). The outlier guard no longer masks large position jumps: if it inflates measurement noise >3× and the jump is physically plausible, the fix is force-accepted (when moving >0.5 m/s or the jump exceeds 15m) so recovery is immediate instead of minute-long.
 
 ## Mobile Performance
 

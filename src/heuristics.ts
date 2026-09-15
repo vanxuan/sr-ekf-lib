@@ -121,6 +121,12 @@ export const GPS_PLAUSIBLE_JUMP_VMAX = 50; // m/s
 export const GPS_PLAUSIBLE_JUMP_OFFSET = 2; // m
 export const GPS_NEAR_STOP_V_THRESH = 1.0;
 export const GPS_NEAR_STOP_DX = 15; // m
+// Below this GPS speed the velocity direction is too noisy (dirStd = velR/gpsV
+// with velR=0.5 reaches 0.5 rad ≈ 29° at 1.0 m/s) to re-initialize heading from.
+// resetFromGps keeps the current learned heading (gyro/mag) instead of snapping
+// ψ to atan2(vx,vy) which — with a zero-velocity fix (vx=vy=0) — is exactly 0,
+// the logged "car icon heading snaps toward the nose / to 0° while parked" bug.
+export const GPS_RESET_PSI_MIN_V = 1.0;
 export const GPS_DIVERGENCE_DIST2 = 10000; // 100m squared
 export const GPS_REWIND_GAP2 = 100; // 10m squared
 export const GPS_LARGE_POS_RESET2 = 1e8; // 10km squared
@@ -176,6 +182,12 @@ export const MAG_DRIFT_SMOOTH_V0 = 1.5; // start of ramp
 export const MAG_DRIFT_SMOOTH_V1 = 2.5; // end of ramp
 export const MAG_DRIFT_MARGIN_LOW = 2.0;
 export const MAG_DRIFT_MARGIN_HIGH = 0.05;
+// When the bias-corrected gyro rate is at/above this the gyro is ACTIVELY
+// reporting rotation, so the compass must confirm it within the tight margin
+// (magRate ≈ gyroRate). The wide 2.0 rad/s low-speed margin exists only for
+// devices where the gyro yaw rate is unavailable at rest — it must not excuse a
+// compass that rotates while a live gyro proves the device is still.
+export const MAG_DRIFT_GYRO_ACTIVE = 0.05;
 export const MAG_GATE_BASE_K = 3.0;
 export const MAG_GATE_FLOOR = 0.5;
 export const MAG_GATE_SPEED_K = 1.5;
@@ -187,6 +199,13 @@ export const MAG_R_STILLNESS_FLOOR = 0.5;
 export const MAG_REST_ALPHA_BASE = 0.5;
 export const MAG_REST_ALPHA_SCALE = 0.5;
 export const MAG_REST_ALPHA_CLAMP = 1.0;
+// Per-updateMag)call cap on the at-rest blend step. alpha ramps to 1.0 for large
+// innovations (fast phone-rotation catch-up), but a corrupted compass can
+// present a large single-call innovation (50-90° band jumps seen in field log).
+// Genuine rotation moves the bearing incrementally between calls, so it never
+// needs a big one-shot step; capping bounds the damage a corrupt compass can do
+// in a single update while still tracking rotations at up to 0.35 rad per call.
+export const MAG_REST_MAX_STEP = 0.35; // rad (~20°)
 export const MAG_REST_PRIOR_DECAY_S = 30;
 export const MAG_REST_PRIOR_DELTA_SCALE = 0.3;
 export const MAG_REST_HOLD_BAND = 0.1; // rad (~5.7°) — ψ may not leave this band from lastMovingPsi while at rest

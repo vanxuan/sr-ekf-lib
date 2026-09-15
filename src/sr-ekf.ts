@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -635,12 +635,16 @@ private _zuptWeight = 0;
         if (dx * dx + dy * dy > 100) {
           this.x[I.X] = x;
           this.x[I.Y] = y;
-          if (this.coasting) {
+if (this.coasting) {
             const spd = Math.sqrt(vx * vx + vy * vy);
             this.lastGpsSpeed = spd;
             this.x[I.V] = spd;
-            this.x[I.PSI] = wrapAngle(Math.atan2(vy, vx));
-            this.x[I.BETA] = 0;
+            // Same zero-velocity heading hazard as resetFromGps: a coast re-acquire
+            // on a stopped fix (vx=vy=0) must not snap ψ to atan2(0,0)=0.
+            if (spd > GPS_RESET_PSI_MIN_V) {
+              this.x[I.PSI] = wrapAngle(Math.atan2(vy, vx));
+              this.x[I.BETA] = 0;
+            }
           }
         }
       }
@@ -1080,9 +1084,20 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
     if (!isFinite(this.robustWeight) || this.robustWeight < 0 || this.robustWeight > 1) this.robustWeight = 1;
   }
 
-  private resetFromGps(gpsX: number, gpsY: number, gpsVx: number, gpsVy: number): void {
+private resetFromGps(gpsX: number, gpsY: number, gpsVx: number, gpsVy: number): void {
     const gpsV = Math.sqrt(gpsVx * gpsVx + gpsVy * gpsVy);
-    const gpsPsi = gpsV > 1e-6 ? Math.atan2(gpsVy, gpsVx) : 0;
+    // Only re-initialize heading from the GPS velocity direction when the
+    // measured speed is large enough that the direction is meaningful
+    // (dirStd = velR/gpsV ≤ 0.5 rad ≈ 29° at 1 m/s). A stationary/creeping fix
+    // reports vx≈vy≈0, whose atan2 is meaningless — and exactly 0 for a perfect
+    // zero, snapping the car icon heading toward the nose on every parked
+    // or poor-accuracy reset (logged "ψ → 0° at v≈0" bug). Preserve the current
+    // learned heading (gyro/mag) and sideslip instead. The learned competitive
+    // test (gpsV > 1e-6) previously treated any nonzero velocity as directional.
+    const reinitPsi = gpsV > GPS_RESET_PSI_MIN_V;
+    const prevPsi = this.x[I.PSI];
+    const prevBeta = this.x[I.BETA];
+    const prevPsiSigma = Math.min(this.S[I.PSI][I.PSI], 0.5);
     // Preserve learned biases (aBiasX, gBiasZ) — they were calibrated during
     // coasting via ZUPT/ZARU and resetting them to 0 would re-introduce the
     // same systematic drift the filter had already corrected.  Only reset
@@ -1093,14 +1108,14 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
     this.x[I.X] = gpsX;
     this.x[I.Y] = gpsY;
     this.x[I.V] = gpsV;
-    this.x[I.PSI] = wrapAngle(gpsPsi);
-    this.x[I.BETA] = 0;
+    this.x[I.PSI] = reinitPsi ? wrapAngle(Math.atan2(gpsVy, gpsVx)) : prevPsi;
+    this.x[I.BETA] = reinitPsi ? 0 : prevBeta;
     this.x[I.A_BIAS_X] = prevABiasX;
     this.x[I.G_BIAS_Z] = prevGBiasZ;
     this.x[I.MAG_DECL] = prevDecl;
     const posSigma = Math.min(this.S[I.X][I.X], 5);
     const velSigma = this.config.measurementNoise.velocity!;
-    const psiSigma = gpsV > 1 ? Math.min(velSigma / gpsV, 0.5) : 0.5;
+    const psiSigma = reinitPsi ? Math.min(velSigma / gpsV, 0.5) : prevPsiSigma;
     // Preserve bias covariances — they reflect the filter's confidence in the
     // learned bias values; resetting to initialCovariance would let them drift
     // freely again, undoing the calibration.
@@ -1114,7 +1129,10 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
     this.S[I.Y][I.Y] = posSigma;
     this.S[I.V][I.V] = velSigma;
     this.S[I.PSI][I.PSI] = psiSigma;
-    this.S[I.PSI][I.V] = 0.3 * psiSigma;
+    // The heading-velocity cross-covariance is only justified when ψ was derived
+    // from this fix's velocity direction; a preserved heading shares no such
+    // relation, so leave it uncoupled.
+    if (reinitPsi) this.S[I.PSI][I.V] = 0.3 * psiSigma;
     this.S[I.BETA][I.BETA] = 0.1;
     this.S[I.A_BIAS_X][I.A_BIAS_X] = biasABSigma;
     this.S[I.G_BIAS_Z][I.G_BIAS_Z] = biasGBSigma;
@@ -1866,8 +1884,16 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
         // at rest, making the mag the sole heading reference. Widen the margin
         // to let genuine phone rotation pass.  At speed the gyro is reliable
         // and the standard tight margin protects against mag drift.
-        const v = Math.abs(this.x[I.V]);
-        const margin = magDriftMargin(v);
+const v = Math.abs(this.x[I.V]);
+        // If the bias-corrected gyro rate is meaningfully nonzero the gyro is
+        // LIVE and actively reporting rotation → the compass must confirm it
+        // within the tight margin (magRate ≈ gyroRate). The wide 2.0 rad/s
+        // low-speed margin is only for devices whose gyro yaw rate is
+        // unavailable at rest; it must not excuse a compass that rotates while
+        // the gyro proves the device is still (the logged 50-90° at-rest ψ
+        // jumps chased a roaming compass with a quiet gyro).
+        const gyroActive = Math.abs(this.lastOmega) >= MAG_DRIFT_GYRO_ACTIVE;
+        const margin = gyroActive ? MAG_DRIFT_MARGIN_HIGH : magDriftMargin(v);
         if (magRate > gyroRate + margin) {
           this.prevCallMagBearing = bearing;
           this.prevCallMagTimeMs = this.lastMagTimeMs;
@@ -2022,6 +2048,25 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
     for (let k = 0; k <= I.PSI; k++) psiDeclCov += this.S[I.PSI][k] * this.S[I.MAG_DECL][k];
     const S = psiVarMag + magDeclVar - 2 * psiDeclCov + r * r;
 
+    // Roaming-compass hold at rest: a defective compass (table interference,
+    // uncalibrated mag, hard-iron) can wander degrees per sample while the
+    // device is physically still. The drift cross-check above only rejects
+    // rotation that EXCEEDS the gyro rate by the wide at-rest margin, so a
+    // roaming compass slips through it. On a device with a WORKING gyro, any
+    // genuine phone rotation at rest rotates the gyro too — a quiet gyro
+    // (|ω| < MAG_DRIFT_GYRO_ACTIVE) together with a compass that is both
+    // non-static and materially disagreeing with ψ is interference, not
+    // motion. Hold ψ instead of marching toward the compass in
+    // MAG_REST_MAX_STEP increments (the logged 20°/step at-rest ψ spin after
+    // a long park, where the 30s lastMovingPsi window had decayed).
+    if (Math.abs(this.x[I.V]) < 0.5 &&
+        Math.abs(this.lastOmega) < MAG_DRIFT_GYRO_ACTIVE &&
+        Math.abs(this.lastMagRate) > MAG_REST_STATIC_RATE &&
+        Math.abs(innov) > MAG_REST_HOLD_BAND) {
+      this.magRejectCount = Math.min(this.magRejectCount + 1, 100);
+      return;
+    }
+
     if (Math.abs(this.x[I.V]) < 0.5) {
       // At rest: Kalman gain is near zero (P[PSI]≈0 from low gyro noise). Blend directly.
       // Adaptive blend: small innovations → 50% (smooth), large innovations → 100% (fast catch-up).
@@ -2069,7 +2114,14 @@ const maxCross   = Math.max(maxPlausibleSpeed * dtBase * 0.5, minCross);
       }
 
       this._debugMagAlpha = alpha;
-      this.x[I.PSI] = wrapAngle(this.x[I.PSI] + innov * alpha);
+      // Bound the per-call blend step: alpha ramps to 1.0 on large innovations,
+      // but a corrupted compass can serve up a large single-call innovation (the
+      // logged 50-93° at-rest ψ yanks). A genuine phone rotation moves the
+      // bearing incrementally between calls and is unaffected by the cap.  PSD
+      // S[PSI][PSI] is untouched here (blend path) so the cap needs no
+      // covariance bookkeeping.
+      const restStep = Math.min(Math.abs(innov) * alpha, MAG_REST_MAX_STEP) * Math.sign(innov);
+      this.x[I.PSI] = wrapAngle(this.x[I.PSI] + restStep);
     } else {
       this._debugMagAlpha = 0;
       for (let i = 0; i < N; i++) this.x[i] += this.tmpMagHS[i] / S * innov * magHeadingTrust;

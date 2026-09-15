@@ -1902,4 +1902,104 @@ describe('SrEkf', () => {
     const dist = Math.sqrt((s.x - gpsX) ** 2 + (s.y - gpsY) ** 2)
     expect(dist).toBeLessThan(5)
   })
+
+  it('should preserve learned heading (not snap to 0) when a stopped GPS fix triggers a reset', () => {
+    // Regression for the logged "ψ → 0° at v≈0" bug (rows 430, 3865 of
+    // srekfnav_logs_2026-09-14_18-37-16_1.json): a near-stopped large-jump reset
+    // (and the guard-inflation reset) re-initializes the state from the incoming
+    // GPS fix. GPS receivers report very small but nonzero velocity noise (e.g.
+    // 1e-4 m/s) when parked — the old guard (gpsV > 1e-6) treated any nonzero
+    // speed as directional, computing atan2(vy, vx) on noise → ψ snapped to the
+    // noise direction (typically ~0°). The fix raises the threshold to 1 m/s: a
+    // zero-speed fix carries no direction information, so resetFromGps must
+    // preserve the learned heading (gyro/mag) instead.
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.5, heading: 0.1 } })
+    ekf.reset(0, 0, 0, 0.7) // learned/assumed heading 0.7 rad, stopped
+    ekf.updateGps(0, 0, 0, 0, 0) // GPS init on a stationary fix (spd=0 → no ψ snap)
+    const psiRef = ekf.getState().psi
+    expect(psiRef).toBeCloseTo(0.7, 5)
+    // 60 s later GPS reports a physically plausible 1 km jump with tiny velocity
+    // noise typical of a parked receiver — old code: atan2(0, 1e-4)=0 → snap;
+    // new code: gpsV < 1.0 → preserve ψ.
+    const ret = ekf.updateGps(1000, 0, 1e-4, 0, 60000)
+    expect(ret).toBe(true)
+    const s = ekf.getState()
+    expect(s.v).toBeLessThan(0.01) // tiny gpsV re-init (preserved heading path)
+    // ψ must NOT be snapped to atan2(0, 1e-4)≈0 by the reset.
+    expect(Math.abs((s.psi - psiRef + Math.PI) % (2 * Math.PI) - Math.PI)).toBeLessThan(1e-6)
+  })
+
+  it('should reject an at-rest compass that rotates while the gyro proves the device is still', () => {
+    // Regression for the logged 50-90° at-rest ψ yanks (rows 3671, 3798, 3860, ...):
+    // a roaming/interference compass served ~1 rad/s rotation while the gyro
+    // (bias-corrected lastOmega) was live. The old low-speed drift margin
+    // (2.0 rad/s) let the jump through — the wide margin exists only for devices
+    // whose gyro yaw rate is unavailable at rest, so it must not apply when the
+    // gyro IS active. With the gyro live the margin is tight (0.05 rad/s) and the
+    // update is rejected outright, leaving ψ untouched.
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.5, heading: 0.1 } })
+    ekf.reset(0, 0, 0, 0)
+    ekf.updateGps(0, 0, 0, 0, 0) // stationary GPS init (gpsStationary=true, trust=1)
+    ekf.predict(0, 0, 0.3, 0.02, 20) // live gyro: ω=0.3 (ZARU gated off, |ω|>0.1)
+    ekf.updateMag(0, 30) // warm-up call (no prior timestamp to compare against)
+    ekf.predict(0, 0, 0.3, 0.02, 210)
+    const psiBefore = ekf.getState().psi
+    // Compass rotates 0.2 rad in 0.2 s → magRate = 1.0 rad/s ≫ gyroRate(0.3)+0.05.
+    ekf.updateMag(0.2, 230)
+    const psiAfter = ekf.getState().psi
+    // Old code: margin = magDriftMargin(0) = 2.0 → 1.0 < 0.3+2.0, so the blend
+    // applied ψ += 0.2·alpha(≈0.6) ≈ 0.12 rad per call (accumulating to the
+    // logged 50-90° jumps). New code rejects the update entirely (Δψ ≈ 0).
+    expect(Math.abs(psiAfter - psiBefore)).toBeLessThan(0.05)
+  })
+
+  it('should cap the at-rest magnetometer blend step to avoid single-call heading yanks', () => {
+    // Regression for the logged single-call 50-93° ψ jumps (rows 3775, 3798,
+    // 3846, ...): at |v|<0.5 the direct blend alpha ramps to 1.0 for large
+    // innovations, so a single corrupted compass sample previously rotated ψ by
+    // almost the full innovation in one updateMag call. The blend step is now
+    // capped at MAG_REST_MAX_STEP (0.35 rad ≈ 20°). A genuine phone rotation
+    // moves the bearing incrementally between calls and is unaffected by the cap.
+    // Note: the sample must arrive SLOWLY (magRate ≤ 0.1 rad/s) — a fast
+    // rotating compass on a quiet gyro is interference and is held outright by
+    // the roaming-compass guard (separate test below), not capped.
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.5, heading: 0.1 } })
+    ekf.reset(0, 0, 0, 0)
+    ekf.updateGps(0, 0, 0, 0, 0)
+    ekf.predict(0, 0, 0, 0.02, 20)
+    ekf.updateMag(0, 30) // warm-up at bearing 0 → ψ anchored at 0
+    const psiBefore = ekf.getState().psi
+    // One sample 1.0 rad (57°) off arriving 15 s later → magRate 0.067 rad/s:
+    // below MAG_REST_STATIC_RATE, so the roaming-compass guard lets it through
+    // and the step cap is what bounds the response.
+    ekf.updateMag(1.0, 15030)
+    const jump = Math.abs((ekf.getState().psi - psiBefore + Math.PI) % (2 * Math.PI) - Math.PI)
+    expect(jump).toBeGreaterThanOrEqual(0.3) // it did move toward the compass
+    expect(jump).toBeLessThanOrEqual(0.35 + 1e-6) // but capped, not ~1.0
+  })
+
+  it('should hold ψ when a roaming compass rotates while the gyro proves the device is still', () => {
+    // Regression for the logged at-rest 20°/step ψ march in the parked tail of
+    // srekfnav_logs_2026-09-14_12-11-55_1.json (rows 3196-3202, 6893-7110, ...):
+    // after the 30 s lastMovingPsi window decays, a defective compass (table
+    // interference) that wanders sample-to-sample pulled ψ toward it in
+    // MAG_REST_MAX_STEP increments — ~200°/s spin while parked. The drift
+    // cross-check cannot catch it: the wide at-rest margin (2.0 rad/s) allows
+    // compass rates up to that bound. Any genuine phone rotation at rest on a
+    // device with a working gyro rotates the gyro too, so a QUIET gyro
+    // (|ω| < MAG_DRIFT_GYRO_ACTIVE) + non-static compass + material innovation
+    // is the interference signature: hold ψ instead of following it.
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.5, heading: 0.1 } })
+    ekf.reset(0, 0, 0, 0)
+    ekf.updateGps(0, 0, 0, 0, 0) // stationary GPS init (gpsStationary=true, trust=1)
+    ekf.predict(0, 0, 0, 0.02, 20) // quiet gyro → lastOmega = 0
+    ekf.updateMag(0, 30) // warm-up call (first call computes no magRate)
+    ekf.predict(0, 0, 0, 0.02, 300)
+    const psiBefore = ekf.getState().psi
+    // Compass rotates 0.2 rad in 0.29 s → magRate ≈ 0.69 rad/s: passes the drift
+    // check (quiet gyro → 2.0 margin) but trips the roaming-compass hold.
+    ekf.updateMag(0.2, 320)
+    const psiAfter = ekf.getState().psi
+    expect(Math.abs(psiAfter - psiBefore)).toBeLessThan(1e-9) // held, not blended
+  })
 })
