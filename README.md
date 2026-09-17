@@ -67,6 +67,7 @@ console.log(nav.x, nav.y, nav.v, nav.psi)  // position, speed, heading
 - **Sideslip state** — separates vehicle heading from velocity direction
 - **Frame alignment** — rotates IMU from device frame to ENU via device orientation
 - **Low-speed jump protection** — 5 defenses against urban GPS multipath
+- **GPS course heading re-anchor** — optional `courseRad` arg re-anchors ψ toward the receiver's smoothed course on turns, where per-fix Doppler flips ~180°
 - **Fast GPS re-acquisition** — snaps to the first valid fix after GPS loss (basement exit, tunnel exit) instead of slowly crawling; divergence auto-detection forces a full reset when the state has clearly drifted
 - **Barometric speed estimation** — `updateBaro()` constrains forward speed on ramps via `vz = v × sin(pitch)` during GPS outages
 - **Robustness in coasting** — GPS fixes are force-accepted (with reset) when coasting, even under Huber down-weighting, so recovery never stalls
@@ -77,7 +78,7 @@ console.log(nav.x, nav.y, nav.v, nav.psi)  // position, speed, heading
 class SrEkf {
   constructor(config?: EkfConfig)
   predict(ax, ay, gz, dt, timestampMs, az?, gx?, gy?): void
-  updateGps(x, y, vx, vy, timestampMs, accuracyMeters?): boolean
+  updateGps(x, y, vx, vy, timestampMs, accuracyMeters?, courseRad?): boolean
   updateMag(bearing, timestampMs): void
   updateBaro(altitude, timestampMs): void      // barometric speed on ramps during GPS outage
   setOrientation(azimuth, pitch, roll): void

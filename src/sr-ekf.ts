@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -65,8 +65,10 @@ export class SrEkf {
   // with a caller-owned buffer for a zero-allocation fast path.
   private readonly _innovCache = new Float64Array(M);
   private readonly _tmpRdv3x3 = matCreate(3, 3);
-  private readonly tmpLatHS = new Float64Array(N);
+private readonly tmpLatHS = new Float64Array(N);
   private readonly tmpLatPre = matCreate(MAG_PRE, MAG_PRE);
+  private readonly tmpCourseHS = new Float64Array(N);
+  private readonly tmpCoursePre = matCreate(MAG_PRE, MAG_PRE);
 
   // ─── GPS latency compensation buffer ───────────────────────────
   private static readonly BUF_CAP = 256;
@@ -99,6 +101,7 @@ export class SrEkf {
   private angAccel = 0;              // |dω/dt| (rad/s²) — angular acceleration magnitude
   private smoothAngAccel = 0;        // EMA of angAccel to sustain boost after transients
   private lastPredictTimeMs = 0;
+  private courseRad: number | null = null; // receiver smoothed course bearing (CW-from-north, rad) from the last updateGps(), if supplied
   private prevCallMagBearing = 0;     // compass bearing at the previous updateMag() call
   private prevCallMagTimeMs = 0;     // timestamp at the previous updateMag() call
   private gpsInitTimeMs = 0;  // Time when GPS first initialized, used for heading init boost
@@ -563,7 +566,8 @@ private _zuptWeight = 0;
     this.saveBuf(timestampMs, rawAx, rawAy, rawGz, dt, rawAz, rawGx, rawGy);
   }
 
-  updateGps(x: number, y: number, vx: number, vy: number, timestampMs: number, accuracyMeters?: number): boolean {
+updateGps(x: number, y: number, vx: number, vy: number, timestampMs: number, accuracyMeters?: number, courseRad?: number): boolean {
+    this.courseRad = courseRad !== undefined && isFinite(courseRad) ? courseRad : null;
     if (!this.gpsInitialized) {
       this.x[I.X] = x;
       this.x[I.Y] = y;
@@ -1600,9 +1604,76 @@ private resetFromGps(gpsX: number, gpsY: number, gpsVx: number, gpsVy: number): 
     const y = this.tmpW;
     for (let i = 0; i < M; i++) y[i] = this.tmpInnov[i];
     cholSolve4(this.tmpL4x4, y);
-    let chiSq = 0;
+let chiSq = 0;
     for (let i = 0; i < M; i++) chiSq += this.tmpInnov[i] * y[i];
     return chiSq;
+  }
+
+  /**
+   * GPS-course heading re-anchor: pulls ψ toward the receiver's smoothed course
+   * (bearing CW-from-north, supplied as the optional 7th updateGps argument)
+   * when the velocity domain is unreliable while position passes. During a
+   * low-speed turn/reversal the per-fix Doppler vector can flip ~180°, latching
+   * ψ onto the flipped branch in a self-consistent Kalman state (the anti-
+   * parallel flip-recovery cannot fire because the flipped components agree
+   * with the wrong heading). The smoothed course stays correct through this, so
+   * heading is re-anchored via a scalar QR pseudo-measurement h(x) = ψ + β,
+   * bounded per fix to GPS_REANCHOR_MAX_STEP. Must be called after chiSqPos and
+   * chiSqVel are computed and before chiSq is finalized (the caller recomputes
+   * chiSq so tmpW matches the post-re-anchor innovation).
+   */
+  private applyGpsCourseReanchor(chiSqPos: number): boolean {
+    if (this.courseRad === null) return false;
+    if (this.coasting) return false;
+    const coursePsi = wrapAngle(Math.PI / 2 - this.courseRad);
+    const spd = Math.sqrt(this.tmpZ[2] * this.tmpZ[2] + this.tmpZ[3] * this.tmpZ[3]);
+    if (!(spd > GPS_REANCHOR_MIN_V)) return false;
+    // At rest the course is meaningless; only re-anchor when GPS confirms motion.
+    if (this.motionStillness > COAST_DAMP_STILL && this.lastGpsSpeed < 0.3) return false;
+    // The position path is the trustworthy reference: only re-anchor when it
+    // passes its own gate (a wrong-branch position fix must not rotate heading).
+    if (!(isFinite(chiSqPos) && chiSqPos <= posGateThreshold(this.config.gateThreshold))) return false;
+
+    const innov = wrapAngle(coursePsi - (this.x[I.PSI] + this.x[I.BETA]));
+    if (!(Math.abs(innov) > GPS_REANCHOR_ANG_MIN)) return false;
+    const innovEff = Math.sign(innov) * Math.min(Math.abs(innov), GPS_REANCHOR_MAX_STEP);
+
+    // Measurement std derives from receiver heading noise, i.e. the sane
+    // velocity measurement noise divided by speed — NOT the inflated velR,
+    // which describes the Doppler domain we are correcting against.
+    let r = this.config.measurementNoise.velocity! / spd;
+    if (!isFinite(r) || r <= 0) r = 1;
+    if (r > Math.PI) r = Math.PI;
+    // Loosen heading covariance before building the pre-array so the fix can
+    // actually move ψ.
+    this.S[I.PSI][I.PSI] = Math.max(this.S[I.PSI][I.PSI], Math.min(r, GPS_REANCHOR_PSI_STD));
+
+    // Pseudo-measurement row hs = H·S for h(x) = ψ + β → H[PSI] = H[BETA] = 1.
+    const hs = this.tmpCourseHS;
+    for (let j = 0; j < N; j++) hs[j] = this.S[I.PSI][j] + this.S[I.BETA][j];
+
+    let sInnov = r * r;
+    for (let j = 0; j < N; j++) sInnov += hs[j] * hs[j];
+    for (let i = 0; i < N; i++) {
+      let ph = 0;
+      for (let k = 0; k <= i; k++) ph += this.S[i][k] * hs[k];
+      this.x[i] += (ph / sInnov) * innovEff;
+    }
+    this.x[I.PSI] = wrapAngle(this.x[I.PSI]);
+
+    // Scalar QR covariance update (measurement row 0 of the pre-array).
+    const A = this.tmpCoursePre;
+    for (let i = 0; i < MAG_PRE; i++)
+      for (let j = 0; j < MAG_PRE; j++)
+        A[i][j] = 0;
+    A[0][0] = r;
+    for (let i = 0; i < N; i++) A[1 + i][0] = hs[i];
+    for (let i = 0; i < N; i++)
+      for (let j = 0; j < N; j++)
+        A[1 + i][1 + j] = this.S[j][i];
+    this.qrInPlace(A, MAG_PRE, MAG_PRE, this.tmpHouseV);
+    this.copySfromQR(A, 1);
+    return true;
   }
 
   private gpsUpdateSingle(posR: number, velR: number): boolean {
@@ -1688,9 +1759,22 @@ private resetFromGps(gpsX: number, gpsY: number, gpsVx: number, gpsVy: number): 
         const cpF = Math.cos(fp), spF = Math.sin(fp);
         this.computeH(cpF, spF);
         this.computeGpsInnovation(this.tmpZ);
-        chiSq = this.computeGpsPostFit(posR, velR, cpF, spF);
+chiSq = this.computeGpsPostFit(posR, velR, cpF, spF);
         this.lastChiSq = chiSq;
       }
+    }
+
+    // GPS-course heading re-anchor: pulls ψ toward the receiver's smoothed
+    // course when the Doppler velocity domain disagrees while position passes.
+    // Recompute the gain via computeGpsPostFit so tmpW matches the post-re-anchor
+    // innovation for the downstream robust/GATE/state-update steps.
+    if (this.applyGpsCourseReanchor(chiSqPos)) {
+      const fpR = this.x[I.PSI] + this.x[I.BETA];
+      const cpR = Math.cos(fpR), spR = Math.sin(fpR);
+      this.computeH(cpR, spR);
+      this.computeGpsInnovation(this.tmpZ);
+      chiSq = this.computeGpsPostFit(posR, velR, cpR, spR);
+      this.lastChiSq = chiSq;
     }
 
     let robustW = 1;

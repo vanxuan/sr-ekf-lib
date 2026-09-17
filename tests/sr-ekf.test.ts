@@ -2002,4 +2002,73 @@ describe('SrEkf', () => {
     const psiAfter = ekf.getState().psi
     expect(Math.abs(psiAfter - psiBefore)).toBeLessThan(1e-9) // held, not blended
   })
+
+  it('should re-anchor heading toward the receiver course when velocity is stuck on the flipped branch', () => {
+    // Regression for the logged U-turn pin bug: during a low-speed turn the
+    // Doppler velocity vector can latch ψ onto a ~180°-off branch while the
+    // receiver course (smoothed ground track) stays correct. The heading-vs-GPS
+    // update and the 180°-flip recovery both measure on the per-fix Doppler
+    // components, which agree with the wrong ψ — so it never corrects. When the
+    // caller supplies the course (7th updateGps arg), the filter re-anchors ψ
+    // toward it via a scalar QR pseudo-measurement.
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.3, heading: 0.1 } })
+    ekf.reset(0, 0, 2, Math.PI) // ψ = π (pointing west / bearing 270°)
+    ekf.updateGps(0, 0, -2, 0, 0) // init snaps ψ to west (atan2(0,-2)=π)
+    const psiRef = ekf.getState().psi
+    expect(Math.abs((psiRef - Math.PI + Math.PI) % (2 * Math.PI) - Math.PI)).toBeLessThan(1e-3)
+    // Same Doppler (still west, spd 2.0 > GPS_REANCHOR_MIN_V), consistent
+    // position, but the true course is NORTH (courseRad = 0):
+    //   coursePsi = π/2 − 0 = π/2 → innov = |π/2 − (π+β)| = π/2 → re-anchor fires.
+    ekf.updateGps(0, 0, -2, 0, 1000, 3.0, 0)
+    const s = ekf.getState()
+    // Moving from west (π) toward north (π/2) means ψ DECREASES.
+    const delta = (s.psi - psiRef + Math.PI) % (2 * Math.PI) - Math.PI
+    expect(delta).toBeLessThan(-0.1) // moved off the west branch toward north
+    // Must be closer to north (π/2) than before, and bounded by the cap.
+    const distBefore = Math.abs((Math.PI / 2 - psiRef + Math.PI) % (2 * Math.PI) - Math.PI)
+    const distAfter = Math.abs((Math.PI / 2 - s.psi + Math.PI) % (2 * Math.PI) - Math.PI)
+    expect(distAfter).toBeLessThan(distBefore)
+  })
+
+  it('should cap the per-fix course re-anchor rotation at GPS_REANCHOR_MAX_STEP', () => {
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.3, heading: 0.1 } })
+    ekf.reset(0, 0, 2, 0) // ψ = 0 (east)
+    ekf.updateGps(0, 0, 2, 0, 0) // init snaps ψ to east
+    const psiRef = ekf.getState().psi
+    expect(Math.abs(psiRef)).toBeLessThan(1e-3)
+    // True course is WEST (courseRad = 3π/2) → coursePsi = π/2 − 3π/2 = −π ≡ π.
+    // Full disagreement |innov| = π would need a 180° rotation; the cap limits
+    // a single fix to GPS_REANCHOR_MAX_STEP (1.05 rad ≈ 60°).
+    ekf.updateGps(0, 0, 2, 0, 1000, 3.0, (3 * Math.PI) / 2)
+    const s = ekf.getState()
+    const delta = (s.psi - psiRef + Math.PI) % (2 * Math.PI) - Math.PI
+    expect(delta).toBeGreaterThan(0.1) // it did rotate toward west (positive direction)
+    expect(Math.abs(delta)).toBeLessThanOrEqual(1.05 + 0.1) // capped, no 180° snap
+  })
+
+  it('should NOT course-re-anchor below GPS_REANCHOR_MIN_V speed', () => {
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.3, heading: 0.1 } })
+    ekf.reset(0, 0, 2, Math.PI)
+    // GPS speed 0.4 m/s (< 0.6): heading of the fix is too noisy to be a reference.
+    ekf.updateGps(0, 0, -0.4, 0, 0) // init snaps ψ to west
+    const psiRef = ekf.getState().psi
+    ekf.updateGps(0, 0, -0.4, 0, 1000, 3.0, 0) // courseRad = north, but spd < MIN_V
+    const s = ekf.getState()
+    const delta = Math.abs((s.psi - psiRef + Math.PI) % (2 * Math.PI) - Math.PI)
+    expect(delta).toBeLessThan(0.05) // unchanged — the low-speed course is distrusted
+  })
+
+  it('should preserve the old behavior when courseRad is omitted (backward compatible)', () => {
+    const ekf = new SrEkf({ measurementNoise: { position: 3.0, velocity: 0.3, heading: 0.1 } })
+    ekf.reset(0, 0, 2, Math.PI)
+    ekf.updateGps(0, 0, -2, 0, 0)
+    const psiRef = ekf.getState().psi
+    // Identical flip scenario to the re-anchor test, but NO course argument:
+    // the Doppler still agrees with ψ (west), so nothing corrects it and the
+    // ψ stays pinned on the wrong branch — exactly the pre-fix behavior.
+    ekf.updateGps(0, 0, -2, 0, 1000, 3.0)
+    const s = ekf.getState()
+    const delta = Math.abs((s.psi - psiRef + Math.PI) % (2 * Math.PI) - Math.PI)
+    expect(delta).toBeLessThan(0.05)
+  })
 })

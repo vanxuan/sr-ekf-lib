@@ -152,6 +152,22 @@ export const HDG_GAIN_INIT_PSI_STD_FLOOR = 0.3;
 export const HDG_GAIN_INIT_SCALE = 0.7;
 export const HDG_GAIN_INIT_BOOST = 2.0;
 
+// ─── GPS course heading re-anchor ──────────────────────────────────
+// During low-speed turns/reversals the receiver's per-fix Doppler velocity
+// vector can flip ~180° (urban multipath, lane ambiguity) while its smoothed
+// ground track (gpsCourse) stays correct. The filter latches ψ onto the flipped
+// branch — the velocity update is self-consistent with the wrong heading so
+// neither the innovation gate nor the 180°-flip-recovery (which measures on the
+// same Doppler components) can correct it, and ψ pins 30-180° off course for
+// many seconds. When the caller supplies the receiver course as an optional
+// updateGps parameter, a scalar QR pseudo-measurement re-anchors ψ toward the
+// course whenever the course disagrees materially with the filter heading while
+// the position fix is consistent (position path is the trustworthy reference).
+export const GPS_REANCHOR_MIN_V = 0.6;      // below this GPS speed the course is too noisy to be a reference
+export const GPS_REANCHOR_ANG_MIN = 0.5;    // rad (~28°) — minimum |course−ψ| disagreement to fire
+export const GPS_REANCHOR_MAX_STEP = 1.05;  // rad (~60°) — per-fix cap on the re-anchor rotation
+export const GPS_REANCHOR_PSI_STD = 0.35;   // rad — floor for S[PSI][PSI] during re-anchor (loosen heading covariance)
+
 // ─── Rest heading block ───────────────────────────────────────────
 export const REST_HDG_V = 1.5;
 export const REST_HDG_BLOCK_V0 = 1.5;

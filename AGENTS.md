@@ -104,6 +104,22 @@ The guard inflates `posR` multiplicatively, widening the measurement uncertainty
 
 The 4-DOF joint Mahalanobis gate (`chiSq < gateThreshold`) is augmented with a 2-DOF position-only χ²: if position alone passes but velocity fails, the update is still accepted. This prevents noisy GPS velocity from blocking valid position corrections at low speeds where velocity error dominates. The position-only χ² uses the same anisotropic noise model (along-track 0.5·posR, cross-track 1.33·posR, heading-rotated) as the main update for gating consistency. **Note**: this separate gating is active when robust M-estimation is disabled (`!rw.enabled`) **or** the re-weighted total is heavily down-weighted (`totalWeight < 0.1`); otherwise the re-weighted chiSq is always accepted and the separate gate is bypassed. While coasting, a failing gate (whether the position sub-gate passes or both fail) forces a `resetFromGps()` instead of rejection, so the filter snaps to the first valid fix after GPS loss.
 
+### GPS Course Heading Re-anchor
+
+Refines ψ at turns. Taking the receiver's *smoothed course* (ground-track bearing, CW-from-north) as an optional 7th `updateGps()` argument (backward compatible — omitted by existing callers), the filter re-anchors heading toward it when the velocity domain is unreliable while position passes. During a low-speed turn/reversal the per-fix Doppler vector can flip ~180°, latching ψ onto the flipped branch in a Kalman state that is *self-consistent with the wrong heading* — the anti-parallel 180°-flip recovery cannot fire because the flipped components agree with ψ. The smoothed course stays correct through this (validated against the position path on field logs), so heading is re-anchored via a scalar QR pseudo-measurement `h(x) = ψ + β` (`H[PSI] = H[BETA] = 1`).
+
+Firing conditions (all must hold):
+- `courseRad` supplied and finite, course converted to math angle `coursePsi = wrapAngle(π/2 − courseRad)`
+- Measured speed `spd = hypot(tmpZ[2], tmpZ[3]) > GPS_REANCHOR_MIN_V` (0.6 m/s — below this the course is too noisy to be a reference)
+- GPS confirms motion (NOT `motionStillness > COAST_DAMP_STILL && lastGpsSpeed < 0.3` — at rest the course is meaningless)
+- Position trusts its own reference: `chiSqPos` finite and `≤ posGateThreshold(gateThreshold)` — a wrong-branch position fix must not rotate heading
+- Heading disagrees materially: `|wrapAngle(coursePsi − (ψ + β))| > GPS_REANCHOR_ANG_MIN` (0.5 rad ≈ 28°)
+- Not coasting
+
+Correction is bounded: `innovEff = sign(innov) · min(|innov|, GPS_REANCHOR_MAX_STEP)` (1.05 rad ≈ 60° per fix) so a single corrupt sample cannot yank ψ. Measurement std `r = measurementNoise.velocity / spd` (NOT the inflated `velR` — that describes the Doppler domain being corrected against), and `S[PSI][PSI]` is pre-loosened to `max(current, min(r, GPS_REANCHOR_PSI_STD))` (0.35 rad floor) so the fix can actually move ψ. After the re-anchor the caller recomputes H/innovation/chiSq (via `computeGpsPostFit`) so downstream robust-weight, gating, and state-update steps run against the post-re-anchor innovation. Scalar QR covariance update uses the same `MAG_PRE` pre-array layout as `applyNonholonomic()`.
+
+Out-of-the-box behavior is unchanged when `courseRad` is omitted (`courseRad = null` → method returns false immediately). Field-log validation (270° increments, 4507 moving fix window): mean absolute heading error 3.32° → 2.64°, p99 ~28°, errors >90° cut 38 → 5, >60° cut 42 → 12 — the sustained 30–180° turn pins collapse to short bounded captures that converge over a few fixes.
+
 ### Anisotropic GPS Covariance
 
 Position measurement noise is modeled as a 2×2 covariance rotated by heading:
@@ -391,7 +407,7 @@ class SrEkf {
           timestampMs: number, az?: number, gx?: number, gy?: number): void
 
   updateGps(x: number, y: number, vx: number, vy: number,
-            timestampMs: number, accuracyMeters?: number): boolean
+            timestampMs: number, accuracyMeters?: number, courseRad?: number): boolean
 
   updateMag(bearing: number, timestampMs: number): void
 
@@ -469,6 +485,6 @@ Designed for 50–400 Hz IMU and 1–10 Hz GPS on resource-constrained devices:
 ## Validation
 
 ```bash
-npm test                 # 120 tests (9 QR verification + 111 unit)
+npm test                 # 136 tests (9 QR verification + 127 unit)
 npm run test:watch       # watch mode
 ```
