@@ -1809,6 +1809,50 @@ describe('SrEkf', () => {
     expect(Math.abs(ekf.getState().psi)).toBeLessThan(0.12)
   })
 
+  it('should hold ψ at rest against a static-but-wrong compass seeded below the old 2 m/s threshold', () => {
+    // Regression for the logged zero-speed mag-march (parked ψ spun up to +176°
+    // in srekfnav_logs_2026-09-17_18-27-13_1.json): the at-rest hold used to
+    // require the compass to be ROTATING (lastMagRate > MAG_REST_STATIC_RATE),
+    // so a compass that was simply WRONG while momentarily static slipped
+    // through and the blend marched ψ toward it in ~20°/step increments. The
+    // driving segments in that log were ~1.5 m/s — below the old 2 m/s
+    // lastMovingPsi seed threshold — so the prior was never captured and the
+    // hold could not engage at all. The hold now seeds above
+    // MAG_MOVING_HEADING_MIN_V (0.5 m/s), keys on the gyro-quiet gate
+    // (|ω| < MAG_REST_ROTATE_MIN) instead of the compass rate, and keeps its
+    // 300 s window so a whole red light / short park is covered.
+    const ekf = new SrEkf({ measurementNoise: { heading: 0.1 } })
+    ekf.reset(0, 0, 1.5, 0) // driving east at 1.5 m/s (> 0.5, < old 2.0)
+    const dt = 0.02
+    let t = 0
+    for (; t < 2; t += dt) {
+      ekf.predict(0, 0, 0, dt, Math.round(t * 1000))
+      ekf.updateGps(1.5 * t, 0, 1.5, 0, Math.round(t * 1000))
+    }
+    let gpsT = Math.round((t - dt) * 1000)
+    // Settle to a stop (no compass yet) so the filter is genuinely at rest
+    // (|v| < 0.5) before the defective compass appears.
+    for (; t < 7; t += 0.2) {
+      const ts = Math.round(t * 1000)
+      ekf.predict(0, 0, 0, 0.2, ts)
+      if (ts - gpsT >= 1000) { gpsT = ts; ekf.updateGps(3, 0, 0, 0, ts) }
+    }
+    expect(Math.abs(ekf.getState().v)).toBeLessThan(0.5) // precondition: at rest
+    // Park with a compass target ~150° off the road heading (ψMag ≈ -150°).
+    const CORRUPT_BEARING = Math.PI / 2 + (2 * Math.PI) / 3
+    let worst = 0
+    for (let i = 0; i < 50; i++) {
+      t += 0.2
+      const ts = Math.round(t * 1000)
+      ekf.predict(0, 0, 0, 0.2, ts)
+      ekf.updateMag(CORRUPT_BEARING, ts)
+      if (ts - gpsT >= 1000) { gpsT = ts; ekf.updateGps(3, 0, 0, 0, ts) }
+      worst = Math.max(worst, Math.abs(ekf.getState().psi))
+    }
+    // The seeded prior must hold ψ on the road heading; old code marched it away.
+    expect(worst).toBeLessThan(0.15)
+  })
+
   it('should track a genuine table rotation via gyro and re-anchor to the compass after it stops', () => {
     // Guard for the gyro-confirmed rotation guard: while |ω| > 0.05 the mag
     // update is skipped, so a real rest rotation (mag bearing rotating in step

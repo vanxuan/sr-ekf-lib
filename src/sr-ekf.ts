@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD, MAG_REST_ROTATE_MIN, MAG_REST_PRIOR_WINDOW_S, MAG_MOVING_HEADING_MIN_V } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -704,7 +704,7 @@ if (this.coasting) {
     // Capture EKF heading while genuinely moving — used as a soft prior
     // in magUpdateSingle at rest to prevent compass interference from
     // pulling ψ off-course at red lights.
-    if (this.lastGpsSpeed > 2 && !this.coasting) {
+    if (this.lastGpsSpeed > MAG_MOVING_HEADING_MIN_V && !this.coasting) {
       this.lastMovingPsi = this.x[I.PSI];
       this.lastMovingTimeMs = effectiveGpsTime;
     }
@@ -2158,19 +2158,24 @@ const v = Math.abs(this.x[I.V]);
       // At α=1.0 the lag drops to ~0° while convergence after rotation stops is still <1.5s.
       let alpha = 0.5 + 0.5 * Math.min(Math.abs(innov), 1);
 
-      // Heading hold at rest: dampen compass pull when it is moving ψ away
-      // from the last known good heading.  Magnetic interference at red lights
-      // (traffic-light poles, power lines, metal structures) corrupts the
-      // compass, pulling ψ off course while the car is stationary.  The prior
-      // decays linearly over 30 s so genuine phone rotations at rest still
-      // take effect.  Gated on gyro rate < 0.1 rad/s to avoid fighting
-      // deliberate rotations.
-      if (Math.abs(this.lastOmega) < 0.1 &&
+      // Heading hold at rest: hold ψ when the compass target disagrees with the
+      // last GPS-validated heading and the gyro proves the device is not
+      // rotating.  Magnetic interference at rest (traffic-light poles, power
+      // lines, hard-iron, table metal) corrupts the compass — dragging ψ off
+      // course in ~20°/step increments even when the compass bearing itself is
+      // momentarily static (field log: parked ψ spun up to 176° toward a
+      // compass ~120° off).  The gyro is the reliable "is the device rotating?"
+      // signal: a genuine phone rotation at rest rotates the gyro (predict()
+      // integrates it), so |ω| ≥ MAG_REST_ROTATE_MIN disables the hold and the
+      // blend tracks the rotation.  The prior is a GPS-validated heading, so it
+      // only exists after genuine motion; with no GPS (e.g. phone rotated on a
+      // table) lastMovingPsi is NaN and the hold never engages.
+      if (Math.abs(this.lastOmega) < MAG_REST_ROTATE_MIN &&
           isFinite(this.lastMovingPsi) &&
           this.lastMovingTimeMs > 0) {
         const secSinceMoving = (this.lastMagTimeMs - this.lastMovingTimeMs) / 1000;
-        if (secSinceMoving > 0 && secSinceMoving < 30) {
-          const priorWeight = 1 - secSinceMoving / 30;
+        if (secSinceMoving > 0 && secSinceMoving < MAG_REST_PRIOR_WINDOW_S) {
+          const priorWeight = 1 - secSinceMoving / MAG_REST_PRIOR_WINDOW_S;
           // Direction from current ψ to the last known good heading
           const priorInnov = wrapAngle(this.lastMovingPsi - this.x[I.PSI]);
           // Positional heading hold. The old rate damp could not stop the
@@ -2179,16 +2184,14 @@ const v = Math.abs(this.x[I.V]);
           // at ~8-30 s (log: mAlpha 0.08-0.2 while psi slid -112 → -125.6 at a
           // red light), and on the very FIRST stopped update priorInnov ≈ 0
           // made the damp evaluate to 1, letting a full ~18.7° jump through.
-          // Hard veto instead: when the compass target disagrees with the
-          // last known good heading by more than the hold band AND the compass
-          // is static (lastMagRate ≈ 0 — red-light interference is a fixed
-          // bias, not rotation), ψ is not allowed to move toward it. A genuine
-          // phone rotation at rest moves the bearing between calls (magRate >
-          // 0), so it passes through the veto and the blend tracks it; the
-          // compass then re-anchors from that new heading.
+          // Hard veto instead: when the compass target disagrees with the last
+          // known good heading by more than the hold band, ψ is not allowed to
+          // move toward it. This now also covers a compass that is momentarily
+          // static but wrong (the logged at-rest mag-march, parked ψ +176°):
+          // the gyro-quiet gate above already establishes the device is not
+          // rotating, so a far-off bearing is interference, not re-orientation.
           const priorDev = wrapAngle(psiMag - this.lastMovingPsi);
-          if (Math.abs(priorDev) > MAG_REST_HOLD_BAND &&
-              Math.abs(this.lastMagRate) < MAG_REST_STATIC_RATE) {
+          if (Math.abs(priorDev) > MAG_REST_HOLD_BAND) {
             alpha = 0;
           } else if (priorInnov !== 0 && innov * priorInnov < 0) {
             const damp = Math.max(0, 1 - priorWeight * Math.min(Math.abs(priorInnov) / 0.3, 1));

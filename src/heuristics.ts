@@ -226,6 +226,20 @@ export const MAG_REST_PRIOR_DECAY_S = 30;
 export const MAG_REST_PRIOR_DELTA_SCALE = 0.3;
 export const MAG_REST_HOLD_BAND = 0.1; // rad (~5.7°) — ψ may not leave this band from lastMovingPsi while at rest
 export const MAG_REST_STATIC_RATE = 0.1; // rad/s — compass below this bearing-rate is "static" (interference), the rest-hold veto engages
+// At rest the gyro is the reliable "is the device rotating?" signal. A
+// bias-corrected rate at/above this (rad/s) means a genuine rotation is in
+// progress (predict() is integrating it), so the compass may legitimately
+// disagree — the rest-hold must not fight it. Zero-speed gyro noise reaches
+// ~0.15 rad/s (p90) on the field logs, so the gate sits well above the noise.
+export const MAG_REST_ROTATE_MIN = 0.3; // rad/s
+// How long a GPS-validated heading (lastMovingPsi) stays a usable prior while
+// parked. Field logs: 121/130 zero-speed ψ excursions happen within 60 s of
+// motion, 129/130 within 120 s — 300 s covers a full red light / short park.
+export const MAG_REST_PRIOR_WINDOW_S = 300; // s
+// Minimum GPS speed to seed the at-rest heading prior. Lowered from 2 m/s
+// because the logged moving segments were ~1.5 m/s, which left lastMovingPsi
+// unset for the whole drive and defeated the hold.
+export const MAG_MOVING_HEADING_MIN_V = 0.5; // m/s
 
 // ─── Pure functions (table-driven, unit-testable) ─────────────────
 
