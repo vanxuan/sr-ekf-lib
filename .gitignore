@@ -1,7 +1,8 @@
 node_modules
 dist
 *.log
-.opencode/
+.opencode/*
+!.opencode/wiki/
 vitest.benchmark.ts
 tests/benchmark.bench.ts
 
@@ -13,5 +14,3 @@ HEADING-INIT-IMPROVEMENT.md
 README-LOWSPEED-ANALYSIS.md
 SR-EKF-LOW-SPEED-ANALYSIS.txt
 VELOCITY-STATE-MACHINE.txt
-/opencode.json
-conductor/
