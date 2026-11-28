@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD, MAG_REST_ROTATE_MIN, MAG_REST_PRIOR_WINDOW_S, MAG_MOVING_HEADING_MIN_V } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD, MAG_REST_ROTATE_MIN, MAG_REST_PRIOR_WINDOW_S, MAG_MOVING_HEADING_MIN_V, MAG_COURSE_VETO_ANG, MAG_COURSE_VETO_FRESH_S, MAG_LATCH_ANG_MAX } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -15,6 +15,7 @@ export class SrEkf {
   private config: Required<EkfConfig>;
   private lastGpsTimeMs = 0;
   private lastGpsSpeed = 0;
+  private lastGpsCourseRad = 0;      // Doppler direction (atan2(vy,vx), rad) of the last fix — independent heading reference for the mag course veto
   private smoothedSpeed?: number;
   private lastImuTimeMs = -Infinity;
   private lastChiSq = 0;
@@ -573,6 +574,7 @@ updateGps(x: number, y: number, vx: number, vy: number, timestampMs: number, acc
       this.x[I.Y] = y;
       const spd = Math.sqrt(vx * vx + vy * vy);
       this.lastGpsSpeed = spd;
+      this.lastGpsCourseRad = Math.atan2(vy, vx);
       this.smoothedSpeed = spd;
       if (spd > 0.1) {
         this.x[I.V] = spd;
@@ -701,12 +703,21 @@ if (this.coasting) {
     // Direction-aware position step-change outlier guard
     const dtSinceLastGps = Math.max(effectiveGpsTime - this.lastGpsTimeMs, 0) / 1000;
     this.lastGpsSpeed = Math.sqrt(vx * vx + vy * vy);
+    this.lastGpsCourseRad = Math.atan2(vy, vx);
     // Capture EKF heading while genuinely moving — used as a soft prior
     // in magUpdateSingle at rest to prevent compass interference from
     // pulling ψ off-course at red lights.
+    // Latch guard: only validate ψ against GPS motion when the Doppler
+    // direction agrees with it. A mag-corrupted heading latched here poisons
+    // the at-rest hold (MAG_REST_HOLD_BAND) for the whole subsequent stop —
+    // the hold would then defend the corrupted bearing against the
+    // GPS-validated one. A refused latch is conservative: the prior just
+    // keeps its previous (older) value and decays out of its window.
     if (this.lastGpsSpeed > MAG_MOVING_HEADING_MIN_V && !this.coasting) {
-      this.lastMovingPsi = this.x[I.PSI];
-      this.lastMovingTimeMs = effectiveGpsTime;
+      if (Math.abs(wrapAngle(Math.atan2(vy, vx) - this.x[I.PSI])) <= MAG_LATCH_ANG_MAX) {
+        this.lastMovingPsi = this.x[I.PSI];
+        this.lastMovingTimeMs = effectiveGpsTime;
+      }
     }
     const maxPlausibleSpeed = Math.max(Math.abs(this.x[I.V]) * 2, 1.0) + 2;
     const dxGps = x - this.x[I.X], dyGps = y - this.x[I.Y];
@@ -2058,6 +2069,33 @@ const v = Math.abs(this.x[I.V]);
     const initCovHeading = this.config.initialCovariance.heading!;
     const psiCov = this.S[I.PSI][I.PSI] * this.S[I.PSI][I.PSI];
     const psiMag = wrapAngle(bearing + this.x[I.MAG_DECL]);
+    // Mag course veto: while GPS confirms genuine motion above the
+    // course-reliability floor, the Doppler direction is an independent
+    // heading reference. A compass disagreeing with it by more than
+    // MAG_COURSE_VETO_ANG is provably the disturbed party (Doppler flips are
+    // transient; a persistent ≥90° disagreement cannot be direction noise) —
+    // skip the update so the mag can neither drag ψ onto the corrupted
+    // bearing nor self-confirm it through the lockout-recovery gate
+    // inflation. Runs before the init snap so the veto also blocks
+    // bootstrapping ψ from a compass that GPS provably contradicts; fails
+    // open when the mag clock trails the GPS clock or no fresh fix exists
+    // (at rest / coasting the compass remains the sole reference and the
+    // rest-hold guards below apply instead).
+    if (this.gpsInitialized &&
+        this.lastGpsSpeed > GPS_REANCHOR_MIN_V &&
+        this.lastGpsTimeMs > 0) {
+      const secSinceGpsFix = (this.lastMagTimeMs - this.lastGpsTimeMs) / 1000;
+      if (secSinceGpsFix >= 0 && secSinceGpsFix < MAG_COURSE_VETO_FRESH_S) {
+        // lastGpsCourseRad is atan2(vy,vx) — already in the ENU-ψ convention,
+        // unlike the optional courseRad argument (CW-from-north) which needs
+        // the π/2 − course conversion.
+        if (Math.abs(wrapAngle(psiMag - this.lastGpsCourseRad)) > MAG_COURSE_VETO_ANG) {
+          this.prevCallMagBearing = bearing;
+          this.prevCallMagTimeMs = this.lastMagTimeMs;
+          return;
+        }
+      }
+    }
     if (psiCov > initCovHeading * 0.99)
       this.x[I.PSI] = psiMag;
 

@@ -168,6 +168,31 @@ export const GPS_REANCHOR_ANG_MIN = 0.5;    // rad (~28°) — minimum |course�
 export const GPS_REANCHOR_MAX_STEP = 1.05;  // rad (~60°) — per-fix cap on the re-anchor rotation
 export const GPS_REANCHOR_PSI_STD = 0.35;   // rad — floor for S[PSI][PSI] during re-anchor (loosen heading covariance)
 
+// ─── Mag course veto (Doppler cross-check while GPS confirms motion) ─
+// The mag innovation gate compares the compass against ψ itself — but at
+// creep speeds the mag OWNS ψ (trust = 1 − v/2.5 ≈ 0.5-0.9), so a disturbed
+// compass is self-consistent with the heading it corrupted: once ψ ≈ compass
+// the gate passes forever. Worse, when the gate does reject (ψ still correct,
+// compass wrong), the lockout-recovery covariance inflation — which assumes
+// ψ drifted from a good compass — reopens the gate to ~150° after 10
+// rejections and the un-capped moving-path Kalman gain yanks ψ onto the
+// corrupted bearing (~60°/call; field log srekfnav 2026-11-28: a compass
+// ~130° off dragged a GPS-validated heading 181°→298° in ~1 s at 1.3 m/s,
+// which then persisted ~30 s until the rest-exit snap corrected it in one
+// violent 115° jump). While GPS confirms motion above the course-reliability
+// floor (GPS_REANCHOR_MIN_V), the Doppler direction is an independent
+// reference: a compass disagreeing with it by more than MAG_COURSE_VETO_ANG
+// is provably the disturbed party (Doppler flips are transient; a ≥90°
+// disagreement cannot be direction noise) — skip the mag update entirely.
+export const MAG_COURSE_VETO_ANG = 1.5;     // rad (~90°) — ≫ Doppler direction noise at the reliability floor
+export const MAG_COURSE_VETO_FRESH_S = 2.0; // s — max age of the GPS fix backing the veto
+// lastMovingPsi latch guard: never seed the at-rest heading prior from a ψ
+// that the Doppler direction contradicts. A mag-corrupted heading latched
+// during creep poisons the MAG_REST_HOLD_BAND protection for the whole
+// subsequent stop (the hold then defends the corrupted bearing against the
+// GPS-validated one).
+export const MAG_LATCH_ANG_MAX = 1.05; // rad (~60°), same bound as GPS_REANCHOR_MAX_STEP
+
 // ─── Rest heading block ───────────────────────────────────────────
 export const REST_HDG_V = 1.5;
 export const REST_HDG_BLOCK_V0 = 1.5;
