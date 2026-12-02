@@ -251,6 +251,21 @@ export const MAG_REST_PRIOR_DECAY_S = 30;
 export const MAG_REST_PRIOR_DELTA_SCALE = 0.3;
 export const MAG_REST_HOLD_BAND = 0.1; // rad (~5.7°) — ψ may not leave this band from lastMovingPsi while at rest
 export const MAG_REST_STATIC_RATE = 0.1; // rad/s — compass below this bearing-rate is "static" (interference), the rest-hold veto engages
+// Apparent-compass-motion gate at rest. The guard above needs the compass to
+// move faster than >5.7°/s before it calls it interference, so the slower
+// step noise measured on a phone lying on a table (1-5° steps every ~0.6 s,
+// with no gyro motion at all) slips through: ψ follows every step and the car
+// icon visibly wobbles. A STABLE compass offset, however, is a real heading
+// reference and must be adopted without lag. Track how long the compass has
+// gone without a material change: while it keeps moving, feed the rest blend a
+// low-passed bearing (MAG_REST_WANDER_TAU_S); once it has been quiet for
+// MAG_REST_STABLE_HOLD_S, trust the raw bearing again. A jump beyond
+// MAG_REST_WANDER_SNAP snaps the filter so genuine re-orientations (and
+// compass recalibrations) are never smeared.
+export const MAG_REST_STABLE_STEP = 0.015; // rad (~0.86°) — bearing change that counts as compass movement
+export const MAG_REST_STABLE_HOLD_S = 5;   // s of no material change before the raw compass is trusted again
+export const MAG_REST_WANDER_TAU_S = 15;   // s — low-pass time constant while the compass is moving at rest
+export const MAG_REST_WANDER_SNAP = 0.5;   // rad (~28.6°) — raw-vs-filtered disagreement treated as a real jump, not wander
 // At rest the gyro is the reliable "is the device rotating?" signal. A
 // bias-corrected rate at/above this (rad/s) means a genuine rotation is in
 // progress (predict() is integrating it), so the compass may legitimately

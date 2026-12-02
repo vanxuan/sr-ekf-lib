@@ -19,7 +19,7 @@ npm run benchmark                       # vitest.benchmark.ts, separate from npm
 
 No lint/formatter script exists. CI runs `npm ci` + `npm test` on Node 18, 20, and 22.
 
-## Suite inventory (141 tests)
+## Suite inventory (145 tests)
 
 | File | Focus |
 |---|---|
@@ -31,6 +31,7 @@ No lint/formatter script exists. CI runs `npm ci` + `npm test` on Node 18, 20, a
 | `tests/diagnostics.test.ts` (8) | Diagnostic fields. |
 | `tests/ring-buf.test.ts` (8) | Latency ring buffer. |
 | `tests/mag-course-veto.test.ts` (4) | Low-speed compass corruption regression ([[concepts/low-speed-heading-corruption]]). |
+| `tests/mag-rest-wander.test.ts` (4) | At-rest compass wander smoothing and stable-offset adoption. |
 
 ## Conventions
 

@@ -1,7 +1,7 @@
 export type { EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
 
 import { N, M, PRE, MAG_PRE, NTRI, I, DEFAULTS, EPS, MOTION_V_CUT, GPS_REST_NOISE, MOTION_V_CUT_STALE, DEVICE_VAR_SCALE, DEVICE_GYRO_SCALE, DEVICE_ACTIVITY_FLOOR, COAST_DAMP_STILL, EkfConfig, NavigationSolution, EkfDiagnostics } from './config';
-import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD, MAG_REST_ROTATE_MIN, MAG_REST_PRIOR_WINDOW_S, MAG_MOVING_HEADING_MIN_V, MAG_COURSE_VETO_ANG, MAG_COURSE_VETO_FRESH_S, MAG_LATCH_ANG_MAX } from './heuristics';
+import { EPS_CTRA as EPS_CTRA_H, posGateThreshold, magDriftMargin, magHeadingTrust as magTrustFn, shouldSkipMagForTrust, headingGainRaw, betaTau as betaTauFn, coastDampingR, coastPriorR, isCoastDampingActive, isVelocityPriorActive, traceOfP as traceOfPHeur, COAST_Q_FACTOR as COAST_Q_FACTOR_H, MAX_POS_SIGMA as MAX_POS_SIGMA_H, MAX_VEL_SIGMA as MAX_VEL_SIGMA_H, BARO_DT_MIN, BARO_DT_MAX, BARO_SIN_PITCH_THRESH, BARO_R_MIN, BARO_R_VZ_SCALE, BARO_CHI_SQ_GATE, BARO_NON_COAST_R_SCALE, MAG_REST_HOLD_BAND, MAG_REST_STATIC_RATE, GPS_RESET_PSI_MIN_V, MAG_DRIFT_GYRO_ACTIVE, MAG_DRIFT_MARGIN_HIGH, MAG_REST_MAX_STEP, GPS_REANCHOR_MIN_V, GPS_REANCHOR_ANG_MIN, GPS_REANCHOR_MAX_STEP, GPS_REANCHOR_PSI_STD, MAG_REST_ROTATE_MIN, MAG_REST_PRIOR_WINDOW_S, MAG_MOVING_HEADING_MIN_V, MAG_COURSE_VETO_ANG, MAG_COURSE_VETO_FRESH_S, MAG_LATCH_ANG_MAX, MAG_REST_STABLE_STEP, MAG_REST_STABLE_HOLD_S, MAG_REST_WANDER_TAU_S, MAG_REST_WANDER_SNAP } from './heuristics';
 
 import { matCreate, matLowerToFull, matLowerToFullInto, chol4x4, cholSolve4, ensureDiag, qrInPlace, wrapAngle, copySfromQR } from './math';
 
@@ -39,6 +39,9 @@ export class SrEkf {
   private _debugMagAlpha = 0;
   private lastMovingPsi = NaN;
   private lastMagRate = 0;
+  private lastMagChangeMs = 0;
+  private restMagEmaRad = NaN;
+  private restMagEmaTimeMs = 0;
   private lastMovingTimeMs = 0;
 
   private readonly tmpF = matCreate(N, N);
@@ -219,6 +222,9 @@ private _zuptWeight = 0;
     this.bufLen = 0;
     this.lastMovingPsi = NaN;
     this.lastMagRate = 0;
+    this.lastMagChangeMs = 0;
+    this.restMagEmaRad = NaN;
+    this.restMagEmaTimeMs = 0;
     this.lastMovingTimeMs = 0;
     this.imuTS.clear();
     this.stepTS.clear();
@@ -1970,6 +1976,7 @@ chiSq = this.computeGpsPostFit(posR, velR, cpF, spF);
         let dBearing = bearing - this.prevCallMagBearing;
         while (dBearing > Math.PI) dBearing -= 2 * Math.PI;
         while (dBearing < -Math.PI) dBearing += 2 * Math.PI;
+        if (Math.abs(dBearing) > MAG_REST_STABLE_STEP) this.lastMagChangeMs = this.lastMagTimeMs;
         const magRate = Math.abs(dBearing / dtCall);
         this.lastMagRate = magRate;
         const gyroRate = Math.abs(this.lastOmega);
@@ -1994,7 +2001,15 @@ const v = Math.abs(this.x[I.V]);
           this.prevCallMagTimeMs = this.lastMagTimeMs;
           return; // drifting compass — do not apply
         }
+      } else {
+        // A gap this long (or a duplicate timestamp) makes the rate meaningless;
+        // restart the stability clock so the next samples cannot inherit a stale
+        // "stable" verdict from before the gap.
+        this.lastMagChangeMs = this.lastMagTimeMs;
       }
+    } else {
+      // First call after reset/start: start the stability clock now.
+      this.lastMagChangeMs = this.lastMagTimeMs;
     }
     this.prevCallMagBearing = bearing;
     this.prevCallMagTimeMs = this.lastMagTimeMs;
@@ -2101,7 +2116,47 @@ const v = Math.abs(this.x[I.V]);
 
     if (shouldSkipMagForTrust(magHeadingTrust)) { this._debugMagTrust = magHeadingTrust; return; }
 
-    const innov = wrapAngle(psiMag - this.x[I.PSI]);
+    // At-rest compass wander smoothing. A phone lying on a table has a
+    // physically constant heading, but the compass steps 1-5° every ~0.6 s
+    // (magnetic noise at a HIGH-accuracy reading). The rest blend below tracks
+    // its target quickly, so feeding it the raw bearing makes ψ copy every step
+    // (measured ±5° of visible wobble). While the device is stationary with a
+    // quiet gyro and the compass keeps moving, feed the blend a low-passed
+    // bearing instead. Once the compass has been quiet for
+    // MAG_REST_STABLE_HOLD_S it is a real reference again (raw, no lag), and a
+    // jump beyond MAG_REST_WANDER_SNAP snaps the filter so a genuine
+    // re-orientation is never smeared.
+    let psiMagTarget = psiMag;
+    const compassStable =
+      (this.lastMagTimeMs - this.lastMagChangeMs) / 1000 >= MAG_REST_STABLE_HOLD_S;
+    const emaEligible = restMag && gpsStationary;
+    if (emaEligible && !compassStable && Math.abs(this.lastOmega) < MAG_DRIFT_GYRO_ACTIVE) {
+      if (!isFinite(this.restMagEmaRad)) {
+        this.restMagEmaRad = psiMag;
+        this.restMagEmaTimeMs = this.lastMagTimeMs;
+      } else {
+        const diff = wrapAngle(psiMag - this.restMagEmaRad);
+        if (Math.abs(diff) > MAG_REST_WANDER_SNAP) {
+          this.restMagEmaRad = psiMag;
+          this.restMagEmaTimeMs = this.lastMagTimeMs;
+        } else {
+          const dtE = Math.min(60, Math.max(1e-3, (this.lastMagTimeMs - this.restMagEmaTimeMs) / 1000));
+          this.restMagEmaRad = wrapAngle(
+            this.restMagEmaRad + diff * (1 - Math.exp(-dtE / MAG_REST_WANDER_TAU_S)),
+          );
+          this.restMagEmaTimeMs = this.lastMagTimeMs;
+        }
+      }
+      psiMagTarget = this.restMagEmaRad;
+    } else if (!emaEligible || compassStable) {
+      // Moving (restart the average at the next stop), or the compass has
+      // settled (raw is authoritative now). A brief gyro spike at rest must
+      // NOT wipe the average: the following compass jump is still smoothed
+      // from the pre-spike reference instead of being treated as a new start.
+      this.restMagEmaRad = NaN;
+    }
+
+    const innov = wrapAngle(psiMagTarget - this.x[I.PSI]);
     this._debugInnovDeg = Math.abs(innov) * 180 / Math.PI;
     const stillness = this.getStillness();
     // Heading variance from Cholesky factor — used in gate threshold so that
@@ -2184,7 +2239,7 @@ const v = Math.abs(this.x[I.V]);
     if (Math.abs(this.x[I.V]) < 0.5 &&
         Math.abs(this.lastOmega) < MAG_DRIFT_GYRO_ACTIVE &&
         Math.abs(this.lastMagRate) > MAG_REST_STATIC_RATE &&
-        Math.abs(innov) > MAG_REST_HOLD_BAND) {
+        Math.abs(wrapAngle(psiMag - this.x[I.PSI])) > MAG_REST_HOLD_BAND) {
       this.magRejectCount = Math.min(this.magRejectCount + 1, 100);
       return;
     }
@@ -2228,7 +2283,7 @@ const v = Math.abs(this.x[I.V]);
           // static but wrong (the logged at-rest mag-march, parked ψ +176°):
           // the gyro-quiet gate above already establishes the device is not
           // rotating, so a far-off bearing is interference, not re-orientation.
-          const priorDev = wrapAngle(psiMag - this.lastMovingPsi);
+          const priorDev = wrapAngle(psiMagTarget - this.lastMovingPsi);
           if (Math.abs(priorDev) > MAG_REST_HOLD_BAND) {
             alpha = 0;
           } else if (priorInnov !== 0 && innov * priorInnov < 0) {
